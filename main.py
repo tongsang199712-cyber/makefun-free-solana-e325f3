@@ -25,29 +25,38 @@ How it trades:
     and 24 bars blended (weights renormalised while history is short),
     divided by recent hourly log-return volatility, with a bonus for a
     fresh 12-bar closing high.
-  - Qualification is absolute, not relative: close above the 24-bar EMA,
-    8-bar EMA above the 24-bar EMA, blended return above a small
-    positive bar (a strong breakout can substitute), and no sharp
-    6-bar drop. A symbol that fails any leg is not bought, however it
-    ranks against the others.
+  - Qualification is absolute, not relative: at least 25 bars of
+    history, close above the 24-bar EMA, 8-bar EMA above the 24-bar
+    EMA, the 24-bar EMA itself rising versus 30 bars ago, blended
+    return above a small positive bar (a strong breakout can
+    substitute), a positive 12-bar return, and no sharp 6-bar drop. A
+    symbol that fails any leg is not bought, however it ranks against
+    the others. The rising-average leg is what keeps the bot from
+    buying the first bounce of a downtrend: the slow average has to be
+    climbing, not merely below the price.
   - The book rebalances every 6 bars into every qualifier, weighted by
     score over volatility and capped per symbol. Total exposure follows
-    breadth and the SOL/WETH market trend: near-full with two or more
-    qualifiers in an up market, half against a falling market, a
-    quarter for a lone qualifier, and a small probe only when a
-    breakout appears with no qualifiers.
+    breadth and the SOL/WETH market trend: high with two or more
+    qualifiers in an up market, reduced against a falling market, small
+    for a lone qualifier. When both SOL and WETH sit below their slow
+    averages the market gate blocks new buys entirely and capital waits
+    in cash.
   - Between rebalances, a non-held symbol closing at a 12-bar high with
-    a 6-bar push over 1.5% is joined the same bar at a starter size, so
-    a rally that starts mid-window is not missed until the next
+    a 6-bar push over 5% is joined the same bar at a starter size, so a
+    rally that starts mid-window is not missed until the next
     rebalance.
-  - Exits run every bar but are patient against hourly whipsaw: five
-    consecutive closes below the slow EMA, a 14% trailing stop from the
-    highest close since entry, or a 14% loss against cost. Exited
-    symbols cool down for 12 bars. Held symbols that stop qualifying
-    are rotated out at the next rebalance.
-  - A guardrail keeper rotates a small slice into the strongest symbol
-    late in the window if filled trades are still scarce, keeping the
-    8-trade minimum reachable at low risk.
+  - Exits run every bar: four consecutive closes below the slow EMA, a
+    12% trailing stop from the highest close since entry (tightened to
+    8% once the position's peak gain passes 6%, so a reversal gives
+    back less of the profit), or a 12% loss against cost. Exited
+    symbols cool down for 12 bars. Held symbols keep their seat while
+    the basic trend holds — the strict entry gate is not re-applied to
+    positions already held, so a one-bar flicker does not churn the
+    book — and rotate out when that basic trend breaks.
+  - A guardrail keeper rotates a small slice (4% of equity) into the
+    strongest not-held symbol from bar 30 on while filled trades are
+    still scarce, keeping the 8-trade minimum reachable at low risk
+    even in a quiet 72-bar window.
 
 The agent-fun/bars-replay/v1 wire protocol (newline-delimited JSON, one
 reply per batch) is implemented directly below. The bot is deterministic:
@@ -61,23 +70,29 @@ import sys
 HOLD_N = 7
 KEEP_N = 7
 REBALANCE_EVERY = 6
-TRAIL_STOP = 0.14
-HARD_STOP = 0.14
-EXIT_CONFIRM_BARS = 5
+TRAIL_STOP = 0.12
+HARD_STOP = 0.12
+EXIT_CONFIRM_BARS = 4
 COOLDOWN_BARS = 12
-MIN_BLEND = 0.003
-SHARP_DROP = -0.05
+MIN_BLEND = 0.02
+SHARP_DROP = -0.04
 SLOW_SPAN = 24
 FAST_SPAN = 8
-BREAKOUT_PUSH = 0.015
-BREAKOUT_FRACTION = 0.4
-EXPOSURE_UP = 0.95
-EXPOSURE_MID = 0.50
-EXPOSURE_ONE = 0.25
-EXPOSURE_PROBE = 0.20
-KEEPER_FRACTION = 0.08
-KEEPER_FROM_SEQ = 42
-KEEPER_MIN_FILLED = 10
+BREAKOUT_PUSH = 0.05
+BREAKOUT_FRACTION = 0.3
+EXPOSURE_UP = 0.85
+EXPOSURE_MID = 0.30
+EXPOSURE_ONE = 0.15
+EXPOSURE_PROBE = 0.10
+KEEPER_FRACTION = 0.04
+KEEPER_FROM_SEQ = 30
+KEEPER_MIN_FILLED = 12
+MIN_HISTORY = 25
+SLOPE_BARS = 30
+REQUIRE_SLOPE = True
+GAIN_LOCK_TRIGGER = 0.06
+GAIN_LOCK_TRAIL = 0.08
+EXPOSURE_STRONG = 0.95
 
 
 def ema(values, span):
@@ -156,7 +171,7 @@ class Bot:
     def score(self, closes):
         """Risk-adjusted momentum, or None when the symbol does not qualify."""
         m = len(closes)
-        if m < 7:
+        if m < MIN_HISTORY:
             return None
         slow = self.slow_average(closes)
         fast = self.fast_average(closes)
@@ -164,12 +179,19 @@ class Bot:
             return None
         if fast is not None and fast <= slow:
             return None
+        if REQUIRE_SLOPE:
+            slow_then = self.slow_average(closes[:-SLOPE_BARS])
+            if slow_then is None or slow <= slow_then:
+                return None
         r6 = closes[-1] / closes[-7] - 1.0
         if r6 < SHARP_DROP:
             return None
         parts = [(0.40, r6)]
         if m >= 13:
-            parts.append((0.30, closes[-1] / closes[-13] - 1.0))
+            r12 = closes[-1] / closes[-13] - 1.0
+            if r12 <= 0:
+                return None
+            parts.append((0.30, r12))
         if m >= 25:
             parts.append((0.30, closes[-1] / closes[-25] - 1.0))
         total_w = sum(w for w, _ in parts)
@@ -179,7 +201,16 @@ class Bot:
             return None
         return blend / volatility(closes) + (0.5 if breakout else 0.0)
 
-    def market_up(self):
+    def still_holds(self, closes):
+        """Looser trend test for keeping an existing position."""
+        if len(closes) < 7:
+            return False
+        slow = self.slow_average(closes)
+        if slow is None or closes[-1] <= slow:
+            return False
+        return closes[-1] / closes[-7] - 1.0 >= SHARP_DROP
+
+    def market_votes(self):
         votes = 0
         seen = 0
         for sym in ("SOL", "WETH"):
@@ -189,9 +220,25 @@ class Bot:
                 seen += 1
                 if closes[-1] > slow:
                     votes += 1
+        return votes, seen
+
+    def market_up(self):
+        votes, seen = self.market_votes()
         return seen > 0 and votes * 2 >= seen
 
+    def market_blocked(self):
+        """True when both market proxies sit below their slow average.
+
+        With SOL and WETH both in a downtrend, new buys have historically
+        been funding other people's exits; the bot holds cash (the
+        guardrail keeper may still rotate a small slice late on).
+        """
+        votes, seen = self.market_votes()
+        return seen >= 2 and votes == 0
+
     def exposure(self, breadth):
+        if breadth >= 3 and self.market_up():
+            return EXPOSURE_STRONG
         if breadth >= 2:
             return EXPOSURE_UP if self.market_up() else EXPOSURE_MID
         if breadth == 1:
@@ -269,8 +316,16 @@ class Bot:
             else:
                 self.below_slow[sym] = 0
             value = self.position_value(sym, positions[sym])
-            hard_hit = value <= costs.get(sym, value) * (1.0 - HARD_STOP)
-            trail_hit = closes[-1] < self.peak[sym] * (1.0 - TRAIL_STOP)
+            cost = costs.get(sym, value)
+            hard_hit = value <= cost * (1.0 - HARD_STOP)
+            # once a position has banked a real gain, trail it tighter so
+            # a reversal gives back less of the profit
+            gain = (value / cost - 1.0) if cost > 0 else 0.0
+            peak_gain = 0.0
+            if cost > 0 and closes[-1] > 0:
+                peak_gain = gain + (self.peak[sym] / closes[-1] - 1.0) * (1.0 + gain)
+            trail = GAIN_LOCK_TRAIL if peak_gain > GAIN_LOCK_TRIGGER else TRAIL_STOP
+            trail_hit = closes[-1] < self.peak[sym] * (1.0 - trail)
             if hard_hit or trail_hit or self.below_slow[sym] >= EXIT_CONFIRM_BARS:
                 orders.append(self.sell_all(sym, positions[sym]))
                 self.cooldown_until[sym] = seq + COOLDOWN_BARS
@@ -281,6 +336,8 @@ class Bot:
 
         # breakout fast entry between rebalances, at a starter size
         if seq % REBALANCE_EVERY != 0:
+            if self.market_blocked():
+                return []
             room = HOLD_N - len(positions)
             if room <= 0:
                 return []
@@ -295,6 +352,8 @@ class Bot:
                 if room <= 0:
                     break
                 if sym in positions or seq < self.cooldown_until.get(sym, -1):
+                    continue
+                if len(self.history[sym]) < MIN_HISTORY:
                     continue
                 if not self.is_breakout(self.history[sym]):
                     continue
@@ -322,8 +381,11 @@ class Bot:
         score_map = {sym: sc for sc, sym in scored}
         rank = {sym: i for i, (_, sym) in enumerate(scored)}
 
-        # held symbols keep their seat while they still qualify
-        keep = [s for s in positions if rank.get(s, 99) < KEEP_N]
+        # held symbols keep their seat while the basic trend holds; the
+        # strict entry gate (slope, blend) is not re-applied to positions
+        # already held, so a one-bar flicker in the slope test does not
+        # churn the book
+        keep = [s for s in positions if self.still_holds(self.history[s])]
         target = list(keep)
         for _, sym in scored:
             if len(target) >= HOLD_N:
@@ -346,19 +408,25 @@ class Bot:
         entering = entering[: max(0, HOLD_N - len(positions))]
 
         # guardrail keeper: small rotation into the strongest symbol when
-        # filled trades are still scarce late in the window
+        # filled trades are still scarce; the scored window may be only
+        # 72 bars, so the keeper arms at bar 36 and also overrides a
+        # quiet rebalance when fills are very scarce
         keeper = False
-        if not entering and self.filled < KEEPER_MIN_FILLED and seq >= KEEPER_FROM_SEQ:
+        keeper_active = self.filled < KEEPER_MIN_FILLED and seq >= KEEPER_FROM_SEQ
+        if keeper_active and (not entering or self.filled < 9):
+            # strongest symbol not already held, by 12-bar return
             best = None
             best_ret = None
             for sym in self.symbols:
+                if sym in positions:
+                    continue
                 closes = self.history[sym]
                 if len(closes) > 12:
                     ret = closes[-1] / closes[-13]
                     if best_ret is None or ret > best_ret:
                         best, best_ret = sym, ret
-            if best is not None and best not in positions:
-                if positions:
+            if best is not None:
+                if len(positions) >= HOLD_N:
                     weak = min(
                         positions,
                         key=lambda s: self.history[s][-1] / self.history[s][-13]
@@ -373,10 +441,13 @@ class Bot:
         if not entering:
             return []
 
+        if not keeper and self.market_blocked():
+            return []
         exposure = KEEPER_FRACTION if keeper else self.exposure(len(scored))
+        weight_syms = list(dict.fromkeys(list(target) + list(entering)))
         weights = {
             sym: max(0.2, score_map.get(sym, 0.5)) / volatility(self.history[sym])
-            for sym in target
+            for sym in weight_syms
         }
         total_w = sum(weights.values())
         for sym in entering:
